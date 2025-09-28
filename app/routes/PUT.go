@@ -1,4 +1,4 @@
-package middleware
+package routes_action
 
 import (
 	"encoding/json"
@@ -6,15 +6,13 @@ import (
 	"net/http"
 )
 
-// Handle Get Request
-
-func GetHandler() http.HandlerFunc {
+func PutHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		fmt.Println("GetHandler dijalankan...")
+		fmt.Println("Put Handler dijalankan...")
 
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]string{
-			"message": "Halo dari GET middleware handler",
+			"message": "Halo dari Put handler",
 		})
 	}
 }

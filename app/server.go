@@ -7,7 +7,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"regexp"
 	"strconv"
 	"sync"
@@ -16,15 +15,13 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/joho/godotenv"
 	"golang.org/x/time/rate"
-	"gorm.io/driver/postgres"
-	"gorm.io/gorm"
-	"gorm.io/gorm/logger"
 
-	"github.com/anan112pcmec/Template/app/middleware"
+	"github.com/anan112pcmec/Template/app/helper"
+	routes_action "github.com/anan112pcmec/Template/app/routes"
+	"github.com/anan112pcmec/Template/app/supabase_app"
 )
 
 type Server struct {
-	DB     *gorm.DB
 	Router *mux.Router
 }
 
@@ -32,14 +29,9 @@ type Appsetting struct {
 	AppName, AppConf, AppPort string
 }
 
-type Dataconfig struct {
-	dbHost, dbUser, dbPass, dbName, dbPort string
-}
-
-// enableCORS sama seperti sebelumnya
 func enableCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", getenvi("ACCESS_CTRL", "Unauthorized"))
+		w.Header().Set("Access-Control-Allow-Origin", helper.Getenvi("ACCESS_CTRL", "Unauthorized"))
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == "OPTIONS" {
@@ -48,8 +40,6 @@ func enableCORS(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
-
-// rateLimiter per IP menggunakan golang.org/x/time/rate
 
 type clientLimiter struct {
 	limiter  *rate.Limiter
@@ -86,21 +76,20 @@ func isBlocked(ip string) bool {
 	}
 
 	if time.Now().After(unblockTime) {
-		delete(blockedIPs, ip) // unblock jika waktu sudah lewat
+		delete(blockedIPs, ip)
 		return false
 	}
 	return true
 }
 
-// Mendapatkan limiter untuk IP tertentu
 func getLimiter(ip string) *rate.Limiter {
 	muClients.Lock()
 	defer muClients.Unlock()
 
 	cl, exists := clients[ip]
 	if !exists {
-		reqLimitStr := getenvi("REQ_LIMIT", "5")
-		burstLimitStr := getenvi("BURST_LIMIT", "100")
+		reqLimitStr := helper.Getenvi("REQ_LIMIT", "5")
+		burstLimitStr := helper.Getenvi("BURST_LIMIT", "100")
 
 		reqLimitFloat, err := strconv.ParseFloat(reqLimitStr, 64)
 		if err != nil {
@@ -120,7 +109,6 @@ func getLimiter(ip string) *rate.Limiter {
 		return limiter
 	}
 
-	// Update lastSeen
 	cl.lastSeen = time.Now()
 	return cl.limiter
 }
@@ -158,7 +146,6 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 			reqInfo = &ipRequestInfo{count: 1, firstSeen: time.Now()}
 			ipRequests[ip] = reqInfo
 		} else {
-			// Reset jika lebih dari 10 detik
 			if time.Since(reqInfo.firstSeen) > 10*time.Second {
 				reqInfo.count = 1
 				reqInfo.firstSeen = time.Now()
@@ -166,13 +153,12 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 				reqInfo.count++
 			}
 
-			// Jika melebihi 150, blokir selama 5 menit
 			if reqInfo.count > 150 {
 				muBlockedIPs.Lock()
 				blockedIPs[ip] = time.Now().Add(5 * time.Minute)
 				muBlockedIPs.Unlock()
 
-				delete(ipRequests, ip) // reset counter setelah blok
+				delete(ipRequests, ip)
 				muIpRequests.Unlock()
 
 				fmt.Printf("🚫 IP %s diblokir karena mengirim %d request dalam 10 detik\n", ip, reqInfo.count)
@@ -182,7 +168,6 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 		}
 		muIpRequests.Unlock()
 
-		// Rate limiter biasa
 		limiter := getLimiter(ip)
 		if !limiter.Allow() {
 			http.Error(w, "Rate limit terlampaui", http.StatusTooManyRequests)
@@ -193,9 +178,6 @@ func rateLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-// Fungsi cek apakah IP sedang diblokir
-
-// Fungsi untuk blokir IP selama durasi tertentu
 func blockIP(ip string, duration time.Duration) {
 	muBlockedIPs.Lock()
 	defer muBlockedIPs.Unlock()
@@ -204,7 +186,6 @@ func blockIP(ip string, duration time.Duration) {
 }
 
 func blockBadRequestsMiddleware(next http.Handler) http.Handler {
-	// Regex pola umum serangan SQLi, XSS, Path Traversal, Command Injection
 	patterns := []string{
 		`(?i)\b(or|and)\b\s+\d+=\d+`, // or 1=1, and 2=2
 		`(?i)union\s+select`,         // UNION SELECT
@@ -215,13 +196,11 @@ func blockBadRequestsMiddleware(next http.Handler) http.Handler {
 		`(?i)sleep\(\d+\)`,           // sleep(10)
 
 		// XSS
-		"(?i)<script> .............</script>", // <script> ... </script>
+		"(?i)<script> .............</script>",
 
-		// Command Injection
 		`(?i)(wget|curl|exec)\s`,
 	}
 
-	// Compile all regex
 	var compiledPatterns []*regexp.Regexp
 	for _, p := range patterns {
 		re := regexp.MustCompile(p)
@@ -234,14 +213,11 @@ func blockBadRequestsMiddleware(next http.Handler) http.Handler {
 			ip = r.RemoteAddr // fallback kalau SplitHostPort gagal
 		}
 
-		// Cek dulu apakah IP diblokir
 		if isBlocked(ip) {
-			// Silent drop atau kasih response
 			http.Error(w, "Forbidden: IP diblokir sementara karena request mencurigakan", http.StatusForbidden)
 			return
 		}
 
-		// Fungsi helper untuk cek string dengan semua pola
 		checkPatterns := func(text string) bool {
 			for _, re := range compiledPatterns {
 				if re.MatchString(text) {
@@ -251,14 +227,12 @@ func blockBadRequestsMiddleware(next http.Handler) http.Handler {
 			return false
 		}
 
-		// Cek URL raw string
 		if checkPatterns(r.URL.RawQuery) || checkPatterns(r.URL.Path) {
 			blockIP(ip, 10*time.Minute)
 			http.Error(w, "Forbidden: Request mengandung pola berbahaya", http.StatusForbidden)
 			return
 		}
 
-		// Cek header tertentu (User-Agent, Referer, Cookie)
 		headersToCheck := []string{"User-Agent", "Referer", "Cookie"}
 		for _, h := range headersToCheck {
 			if checkPatterns(r.Header.Get(h)) {
@@ -268,10 +242,8 @@ func blockBadRequestsMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Cek body jika method POST/PUT/PATCH
 		if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" {
 			if r.Body != nil {
-				// Baca body tanpa menghilangkan data untuk handler selanjutnya
 				bodyBytes, err := io.ReadAll(r.Body)
 				if err == nil {
 					bodyStr := string(bodyBytes)
@@ -280,7 +252,6 @@ func blockBadRequestsMiddleware(next http.Handler) http.Handler {
 						http.Error(w, "Forbidden: Request mengandung pola berbahaya", http.StatusForbidden)
 						return
 					}
-					// Reset body agar bisa dibaca ulang oleh handler
 					r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 				}
 			}
@@ -299,56 +270,38 @@ func (server *Server) initialize(appconfig Appsetting) {
 	server.Router.Use(enableCORS)
 	server.Router.Use(rateLimitMiddleware)
 
+	supabase_app.Connect()
+
 	go cleanupClients()
 
-	var dbConfig = Dataconfig{
-		dbHost: getenvi("DBHOST", "localhost"),
-		dbUser: getenvi("DBUSER", "postgres"),
-		dbPass: getenvi("DBPASS", "Faiz"),
-		dbName: getenvi("DBNAME", "perpustakaan"),
-		dbPort: getenvi("DBPORT", "8082"),
-	}
-
-	var err error
-	dsn := fmt.Sprintf(
-		"host=%s user=%s password=%s dbname=%s port=%s sslmode=disable TimeZone=Asia/Jakarta",
-		dbConfig.dbHost, dbConfig.dbUser, dbConfig.dbPass, dbConfig.dbName, dbConfig.dbPort,
-	)
-
-	fmt.Println("DSN yang digunakan:", dsn)
-	server.DB, err = gorm.Open(postgres.Open(dsn), &gorm.Config{
-		Logger: logger.Default.LogMode(logger.Info),
-	})
-	if err != nil {
-		panic("Server Gagal Menyambungkan ke database")
-	} else {
-		fmt.Println("Berhasil terhubung ke database:", getenvi("DBNAME", "DBMU"))
-		fmt.Println("DB_NAME dari .env:", os.Getenv("DB_NAME"))
-	}
-
-	var currentDB string
-	server.DB.Raw("SELECT current_database();").Scan(&currentDB)
-	fmt.Println("Database yang sedang digunakan:", currentDB)
-
-	server.Router.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("Halo dari " + appconfig.AppName))
+	server.Router.Methods(http.MethodOptions).HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
 	})
 
-	server.Router.Handle("/endpoint.go", middleware.PostHandler(server.DB)).Methods("POST", "OPTIONS")
-	server.Router.Handle("/endpoint.go", middleware.GetHandler()).Methods("GET")
-	server.Router.HandleFunc("/ws", middleware.HandleWebSocket)
+	server.Router.PathPrefix("/").Handler(http.HandlerFunc(
+		routes_action.GetHandler(),
+	)).Methods("GET")
+
+	server.Router.PathPrefix("/").Handler(http.HandlerFunc(
+		routes_action.PostHandler(),
+	)).Methods("POST")
+
+	server.Router.PathPrefix("/").Handler(http.HandlerFunc(
+		routes_action.PutHandler(),
+	)).Methods("PUT")
+
+	server.Router.PathPrefix("/").Handler(http.HandlerFunc(
+		routes_action.PatchHandler(),
+	)).Methods("PATCH")
+
+	server.Router.PathPrefix("/").Handler(http.HandlerFunc(
+		routes_action.DeleteHandler(),
+	)).Methods("DELETE")
 }
 
 func (server *Server) Run(alamat string) {
 	fmt.Printf("Berjalan di port %s\n", alamat)
 	log.Fatal(http.ListenAndServe(alamat, server.Router))
-}
-
-func getenvi(key, fallback string) string {
-	if value, ok := os.LookupEnv(key); ok {
-		return value
-	}
-	return fallback
 }
 
 func Run() {
@@ -358,9 +311,9 @@ func Run() {
 	}
 	var server = Server{}
 	var appconfig = Appsetting{
-		AppName: getenvi("APPNAME", "backend"),
-		AppConf: getenvi("APPENV", "developmentcoy"),
-		AppPort: getenvi("APPPORT", "8081"),
+		AppName: helper.Getenvi("APPNAME", "backend"),
+		AppConf: helper.Getenvi("APPENV", "developmentcoy"),
+		AppPort: helper.Getenvi("APPPORT", "8081"),
 	}
 
 	server.initialize(appconfig)
